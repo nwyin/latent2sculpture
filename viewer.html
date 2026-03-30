@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>latent2sculpture viewer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #1a1a2e; color: #e0e0e0; font-family: 'SF Mono', 'Fira Code', monospace; overflow: hidden; }
+  canvas { display: block; }
+
+  #dropzone {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    z-index: 10; pointer-events: none;
+  }
+  #dropzone.empty { pointer-events: auto; }
+  #dropzone.dragging { background: rgba(100, 200, 255, 0.08); }
+  #dropzone.dragging .drop-prompt { border-color: #64c8ff; color: #64c8ff; }
+
+  .drop-prompt {
+    border: 2px dashed #555; border-radius: 12px;
+    padding: 48px 64px; text-align: center;
+    transition: all 0.2s;
+  }
+  .drop-prompt h2 { font-weight: 400; font-size: 18px; margin-bottom: 8px; }
+  .drop-prompt p { font-size: 13px; color: #888; }
+
+  #hud {
+    position: absolute; top: 16px; left: 16px; z-index: 5;
+    font-size: 12px; color: #888; line-height: 1.6;
+  }
+  #hud .filename { color: #64c8ff; font-size: 14px; }
+  #hud .stat { color: #aaa; }
+  #hud.fade-out { opacity: 0; transition: opacity 1.5s ease; pointer-events: none; }
+
+  #controls {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    z-index: 5; display: flex; gap: 8px;
+  }
+  #controls button {
+    background: rgba(255,255,255,0.08); border: 1px solid #444; border-radius: 6px;
+    color: #ccc; padding: 6px 14px; font-family: inherit; font-size: 12px; cursor: pointer;
+    transition: all 0.15s;
+  }
+  #controls button:hover { background: rgba(255,255,255,0.15); border-color: #888; }
+
+  #hint {
+    position: absolute; bottom: 16px; right: 16px; z-index: 5;
+    font-size: 11px; color: #555;
+  }
+</style>
+</head>
+<body>
+
+<div id="dropzone" class="empty">
+  <div class="drop-prompt">
+    <h2>drop an .stl file here</h2>
+    <p>or click to browse</p>
+    <input type="file" id="fileinput" accept=".stl" style="display:none">
+  </div>
+</div>
+
+<div id="hud" style="display:none">
+  <div class="filename" id="hud-name"></div>
+  <div class="stat" id="hud-verts"></div>
+  <div class="stat" id="hud-faces"></div>
+  <div class="stat" id="hud-size"></div>
+</div>
+
+<div id="controls" style="display:none">
+  <button id="btn-wireframe">wireframe</button>
+  <button id="btn-reset">reset view</button>
+  <button id="btn-color">next color</button>
+  <button id="btn-new">load another</button>
+</div>
+
+<div id="hint">scroll to zoom · drag to orbit · shift+drag to pan</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+
+const COLORS = [0x64c8ff, 0xff6b9d, 0xc8ff64, 0xffa64c, 0xb48cff, 0x4cffd4];
+let colorIdx = 0;
+
+// Scene setup
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a2e);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(3, 2, 3);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+// Lighting
+const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+scene.add(ambient);
+
+const key = new THREE.DirectionalLight(0xffffff, 1.2);
+key.position.set(5, 8, 5);
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0x8888ff, 0.4);
+fill.position.set(-3, 2, -3);
+scene.add(fill);
+
+const rim = new THREE.DirectionalLight(0xff8844, 0.3);
+rim.position.set(0, -2, -5);
+scene.add(rim);
+
+// Grid
+const grid = new THREE.GridHelper(4, 20, 0x333355, 0x222244);
+scene.add(grid);
+
+// State
+let currentMesh = null;
+let wireframe = false;
+
+function loadSTL(buffer, filename, filesize) {
+  const loader = new STLLoader();
+  const geometry = loader.parse(buffer);
+  geometry.computeVertexNormals();
+
+  // Center and auto-scale
+  geometry.computeBoundingBox();
+  const box = geometry.boundingBox;
+  const center = new THREE.Vector3();
+  box.getCenter(center);
+  geometry.translate(-center.x, -center.y, -center.z);
+
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const scale = 2.0 / maxDim;
+  geometry.scale(scale, scale, scale);
+
+  // Lift so it sits on the grid
+  geometry.computeBoundingBox();
+  const yMin = geometry.boundingBox.min.y;
+  geometry.translate(0, -yMin, 0);
+
+  if (currentMesh) scene.remove(currentMesh);
+
+  const material = new THREE.MeshStandardMaterial({
+    color: COLORS[colorIdx % COLORS.length],
+    roughness: 0.35,
+    metalness: 0.15,
+    flatShading: false,
+    wireframe: wireframe,
+    side: THREE.DoubleSide,
+  });
+
+  currentMesh = new THREE.Mesh(geometry, material);
+  scene.add(currentMesh);
+
+  // HUD — show briefly then fade
+  const hud = document.getElementById('hud');
+  hud.style.display = 'block';
+  hud.classList.remove('fade-out');
+  document.getElementById('controls').style.display = 'flex';
+  dropzone.style.display = 'none';
+  document.getElementById('hud-name').textContent = filename;
+  document.getElementById('hud-verts').textContent = `${geometry.attributes.position.count.toLocaleString()} vertices`;
+  document.getElementById('hud-faces').textContent = `${(geometry.index ? geometry.index.count / 3 : geometry.attributes.position.count / 3).toLocaleString()} faces`;
+  document.getElementById('hud-size').textContent = `${(filesize / 1024).toFixed(1)} KB`;
+
+  // Fade HUD after 3 seconds
+  clearTimeout(window._hudTimer);
+  window._hudTimer = setTimeout(() => hud.classList.add('fade-out'), 3000);
+
+  // Reset camera
+  resetView();
+}
+
+function resetView() {
+  controls.reset();
+  camera.position.set(3, 2, 3);
+  controls.target.set(0, 0.8, 0);
+  controls.update();
+}
+
+// Drop handling
+const dropzone = document.getElementById('dropzone');
+const fileinput = document.getElementById('fileinput');
+
+function handleFile(file) {
+  if (!file || !file.name.toLowerCase().endsWith('.stl')) return;
+  const reader = new FileReader();
+  reader.onload = (e) => loadSTL(e.target.result, file.name, file.size);
+  reader.readAsArrayBuffer(file);
+}
+
+document.addEventListener('dragover', (e) => { e.preventDefault(); });
+document.addEventListener('drop', (e) => {
+  e.preventDefault();
+  if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+});
+
+dropzone.addEventListener('click', () => fileinput.click());
+fileinput.addEventListener('change', () => { if (fileinput.files.length) handleFile(fileinput.files[0]); });
+
+// Controls
+document.getElementById('btn-wireframe').addEventListener('click', () => {
+  if (!currentMesh) return;
+  wireframe = !wireframe;
+  currentMesh.material.wireframe = wireframe;
+  document.getElementById('btn-wireframe').textContent = wireframe ? 'solid' : 'wireframe';
+});
+
+document.getElementById('btn-reset').addEventListener('click', resetView);
+
+document.getElementById('btn-color').addEventListener('click', () => {
+  if (!currentMesh) return;
+  colorIdx++;
+  currentMesh.material.color.setHex(COLORS[colorIdx % COLORS.length]);
+});
+
+document.getElementById('btn-new').addEventListener('click', () => fileinput.click());
+
+// Resize
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// Render loop
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
