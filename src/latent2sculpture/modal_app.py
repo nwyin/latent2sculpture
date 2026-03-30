@@ -84,7 +84,7 @@ def extract_on_gpu(prompt: str, model_name: str = "gpt2") -> tuple[dict[str, byt
         def make_hook(idx):
             def hook(module, input, output):
                 out = output[0] if isinstance(output, tuple) else output
-                attn_outputs.append(out.detach().cpu().numpy())
+                attn_outputs.append(out.detach().cpu().float().numpy())
 
             return hook
 
@@ -103,10 +103,10 @@ def extract_on_gpu(prompt: str, model_name: str = "gpt2") -> tuple[dict[str, byt
         h.remove()
 
     hidden_states = outputs.hidden_states
-    residual_stream = np.stack([h[0].cpu().numpy() for h in hidden_states[1:]], axis=0)
+    residual_stream = np.stack([h[0].cpu().float().numpy() for h in hidden_states[1:]], axis=0)
 
     attentions = outputs.attentions
-    attention_weights = np.stack([a[0].cpu().numpy() for a in attentions], axis=0)
+    attention_weights = np.stack([a[0].cpu().float().numpy() for a in attentions], axis=0)
 
     attention_output = np.stack(attn_outputs, axis=0)
     if attention_output.ndim == 4:
