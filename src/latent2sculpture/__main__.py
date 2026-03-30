@@ -48,16 +48,46 @@ def reduce(input_path: str, method: str, activation_type: str, output: str):
 
 @cli.command()
 @click.option("--input", "input_path", required=True, help="Path to pointcloud.safetensors.")
-@click.option("--grid-size", default=64, show_default=True, help="Voxel grid resolution per axis.")
-@click.option("--bandwidth", default=None, type=float, help="KDE bandwidth (auto if not set).")
-@click.option("--iso-level", default=0.5, show_default=True, help="Isosurface threshold (0-1, relative to density range).")
+@click.option(
+    "--strategy",
+    default="density",
+    type=click.Choice(["density", "skeleton"]),
+    show_default=True,
+    help="Meshing strategy: 'density' (KDE + marching cubes) or 'skeleton' (branching tubes).",
+)
+@click.option("--grid-size", default=64, show_default=True, help="Voxel grid resolution (density only).")
+@click.option("--bandwidth", default=None, type=float, help="KDE bandwidth, auto if not set (density only).")
+@click.option("--iso-level", default=0.5, show_default=True, help="Isosurface threshold 0-1 (density only).")
+@click.option("--tube-radius", default=0.02, show_default=True, help="Tube radius (skeleton only).")
+@click.option("--k-neighbors", default=6, show_default=True, help="KNN connections per point (skeleton only).")
 @click.option("--output", default="sculpture.stl", show_default=True, help="Output path for STL mesh.")
-def mesh(input_path: str, grid_size: int, bandwidth: float | None, iso_level: float, output: str):
+def mesh(
+    input_path: str,
+    strategy: str,
+    grid_size: int,
+    bandwidth: float | None,
+    iso_level: float,
+    tube_radius: float,
+    k_neighbors: int,
+    output: str,
+):
     """Generate a 3D mesh from a point cloud."""
     from latent2sculpture.mesh import generate_mesh
 
-    click.echo(f"Generating mesh (grid={grid_size}, bandwidth={'auto' if bandwidth is None else bandwidth}, iso={iso_level})...")
-    out = generate_mesh(input_path, output, grid_size=grid_size, bandwidth=bandwidth, iso_level=iso_level)
+    if strategy == "skeleton":
+        click.echo(f"Generating skeleton mesh (tube_radius={tube_radius}, k={k_neighbors})...")
+    else:
+        click.echo(f"Generating density mesh (grid={grid_size}, bandwidth={'auto' if bandwidth is None else bandwidth}, iso={iso_level})...")
+    out = generate_mesh(
+        input_path,
+        output,
+        grid_size=grid_size,
+        bandwidth=bandwidth,
+        iso_level=iso_level,
+        strategy=strategy,
+        tube_radius=tube_radius,
+        k_neighbors=k_neighbors,
+    )
     click.echo(f"Saved mesh to {out}")
 
 

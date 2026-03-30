@@ -120,30 +120,141 @@ def cleanup_mesh(mesh):
     return mesh
 
 
+def generate_skeleton_mesh(
+    points: np.ndarray,
+    tube_radius: float = 0.02,
+    k_neighbors: int = 6,
+    tube_segments: int = 8,
+):
+    """Generate a branching mesh by building a graph from the point cloud and tubing edges.
+
+    1. Build a k-nearest-neighbors graph from the 3D points.
+    2. Compute a minimum spanning tree — this gives the "skeleton" with natural branching.
+    3. Add back some non-tree edges for extra connectivity (controlled by k_neighbors).
+    4. Generate a tube (cylinder) mesh along each edge.
+
+    The result is a coral/tree/neural-network-like structure.
+    """
+    import trimesh
+    from scipy.sparse.csgraph import minimum_spanning_tree
+    from scipy.spatial import KDTree
+
+    n = points.shape[0]
+    effective_k = min(k_neighbors, n - 1)
+
+    # Build KNN graph
+    tree = KDTree(points)
+    distances, indices = tree.query(points, k=effective_k + 1)  # +1 because first neighbor is self
+
+    # Build sparse distance matrix for MST
+    from scipy.sparse import lil_matrix
+
+    graph = lil_matrix((n, n))
+    for i in range(n):
+        for j_idx in range(1, effective_k + 1):  # skip self
+            j = indices[i, j_idx]
+            d = distances[i, j_idx]
+            graph[i, j] = d
+            graph[j, i] = d
+
+    # Minimum spanning tree gives the skeleton
+    mst = minimum_spanning_tree(graph.tocsr())
+    mst_edges = set()
+    rows, cols = mst.nonzero()
+    for r, c in zip(rows, cols):
+        mst_edges.add((min(r, c), max(r, c)))
+
+    # Add some extra KNN edges beyond MST for richer connectivity
+    extra_k = min(3, effective_k)
+    all_edges = set(mst_edges)
+    for i in range(n):
+        for j_idx in range(1, extra_k + 1):
+            j = indices[i, j_idx]
+            all_edges.add((min(i, j), max(i, j)))
+
+    # Generate tube mesh for each edge
+    meshes = []
+    for i, j in all_edges:
+        p0, p1 = points[i], points[j]
+        length = np.linalg.norm(p1 - p0)
+        if length < 1e-8:
+            continue
+
+        # Create a cylinder along Z axis, then transform
+        cyl = trimesh.creation.cylinder(radius=tube_radius, height=length, sections=tube_segments)
+
+        # Compute rotation from Z-axis to edge direction
+        direction = (p1 - p0) / length
+        z_axis = np.array([0.0, 0.0, 1.0])
+
+        # Rotation matrix from z_axis to direction
+        v = np.cross(z_axis, direction)
+        s = np.linalg.norm(v)
+        c = np.dot(z_axis, direction)
+
+        if s < 1e-8:
+            if c > 0:
+                rot = np.eye(4)
+            else:
+                rot = np.eye(4)
+                rot[0, 0] = -1
+                rot[2, 2] = -1
+        else:
+            vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+            r_mat = np.eye(3) + vx + vx @ vx * (1 - c) / (s * s)
+            rot = np.eye(4)
+            rot[:3, :3] = r_mat
+
+        # Translate to midpoint
+        midpoint = (p0 + p1) / 2
+        rot[:3, 3] = midpoint
+
+        cyl.apply_transform(rot)
+        meshes.append(cyl)
+
+    # Add small spheres at each point for smooth joints
+    for p in points:
+        sphere = trimesh.creation.icosphere(subdivisions=1, radius=tube_radius * 1.3)
+        sphere.apply_translation(p)
+        meshes.append(sphere)
+
+    combined = trimesh.util.concatenate(meshes)
+    return combined
+
+
 def generate_mesh(
     input_path: str | Path,
     output_path: str | Path,
     grid_size: int = 64,
     bandwidth: float | None = None,
     iso_level: float = 0.5,
+    strategy: str = "density",
+    tube_radius: float = 0.02,
+    k_neighbors: int = 6,
 ) -> Path:
-    """Full meshing pipeline: load point cloud -> density field -> marching cubes -> STL.
+    """Full meshing pipeline: load point cloud -> mesh -> STL.
 
     Args:
         input_path: Path to pointcloud.safetensors
         output_path: Path to write sculpture.stl
-        grid_size: Voxel grid resolution per axis.
-        bandwidth: KDE bandwidth (None for auto via Scott's rule).
-        iso_level: Isosurface threshold as fraction of density range (0-1).
+        grid_size: Voxel grid resolution per axis (density strategy only).
+        bandwidth: KDE bandwidth, None for auto (density strategy only).
+        iso_level: Isosurface threshold 0-1 (density strategy only).
+        strategy: 'density' for KDE + marching cubes, 'skeleton' for branching tubes.
+        tube_radius: Radius of skeleton tubes (skeleton strategy only).
+        k_neighbors: KNN connections per point (skeleton strategy only).
 
     Returns:
         Path to the saved STL file.
     """
     points, metadata = load_pointcloud(input_path)
 
-    density, coords = compute_density_field(points, grid_size=grid_size, bandwidth=bandwidth)
-    mesh = extract_mesh(density, coords, iso_level=iso_level)
-    mesh = cleanup_mesh(mesh)
+    if strategy == "skeleton":
+        mesh = generate_skeleton_mesh(points, tube_radius=tube_radius, k_neighbors=k_neighbors)
+    else:
+        density, coords = compute_density_field(points, grid_size=grid_size, bandwidth=bandwidth)
+        mesh = extract_mesh(density, coords, iso_level=iso_level)
+        mesh = cleanup_mesh(mesh)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
